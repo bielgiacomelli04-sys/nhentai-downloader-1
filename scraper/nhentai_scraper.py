@@ -133,6 +133,16 @@ class RateLimiter:
             )
             self._disabled = True
             return
+            LOG_PATH = Path(__file__).with_name("scraper_errors.txt")
+
+
+            def log_to_file(message: str) -> None:
+                try:
+                    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+                    with LOG_PATH.open("a", encoding="utf-8") as f:
+                        f.write(f"[{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}] {message}\n")
+                except Exception:
+                    logger.debug("Failed to write log entry", exc_info=True)
         else:
             self._disabled = False
 
@@ -318,6 +328,14 @@ class Scraper:
             log.warning(f"Failed to dump JSON to {json_path}: {e}")
             return False
 
+    def _count_existing_pages(self, doujin_dir: Path, expected_pages: int) -> int:
+        exts = ["jpg", "jpeg", "png", "webp", "gif", "bmp"]
+        found = 0
+        for i in range(1, expected_pages + 1):
+            if any((doujin_dir / f"{i}.{ext}").exists() for ext in exts):
+                found += 1
+        return found
+
     @staticmethod
     def _is_req_success(status_code: int) -> bool:
         """Check if HTTP status code indicates success (2xx range)."""
@@ -398,6 +416,8 @@ class Scraper:
 
         # Download the initial image
         if not await self._download_image(doujin_dir, start_url):
+            fail_count += 1
+            log_to_file(f"{doujin_dir.name}: failed to download first image {start_url}")
             return fail_count, success_count
 
         success_count += 1
@@ -477,8 +497,13 @@ class Scraper:
 
         # Download the initial image
         if not await self._download_image(doujin_dir, start_url):
-            error_happened = True
-            return True
+            log.warning(
+                f"Doujin #{int(doujin_dir.name):06}: failed to download first page while retrying safely."
+            )
+            log_to_file(
+                f"{doujin_dir.name}: failed first page while retrying safely ({start_url})"
+            )
+            return False
 
         downloaded_pages += 1
         log.debug(
@@ -519,8 +544,28 @@ class Scraper:
 
         doujin_dir: Path = self.save_dir / str(id)
         if doujin_dir.exists():
-            log.warning(f"Doujin directory {doujin_dir} already exists: skipping")
-            return doujin_dir
+            pages_expected: int | None = None
+            meta_path = doujin_dir / "meta.json"
+            if meta_path.exists():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    pages_expected = int(meta.get("pages")) if meta.get("pages") else None
+                except Exception:
+                    pages_expected = None
+
+            if pages_expected:
+                have = self._count_existing_pages(doujin_dir, pages_expected)
+                if have >= pages_expected:
+                    log.warning(
+                        f"Doujin directory {doujin_dir} already exists and appears complete: skipping"
+                    )
+                    return doujin_dir
+                else:
+                    log.info(
+                        f"Doujin directory {doujin_dir} incomplete ({have}/{pages_expected}); retrying download"
+                    )
+            else:
+                log.info(f"Doujin directory {doujin_dir} exists without usable meta; retrying download")
 
         ###### Req for the tags
         url_cover: str = self._build_doujin_url(id)
@@ -536,6 +581,7 @@ class Scraper:
         page_count: int | None = tags.get("pages")
         if not page_count:
             log.warning(f"Skipping doujinshi #{id:05}: Page count not found")
+            log_to_file(f"{id}: page count not found")
             return
 
         if not self._save_doujin_json(doujin_dir, tags):
@@ -557,6 +603,7 @@ class Scraper:
             log.warning(
                 f"Could not parse direct link of first image for url: {url_first_page}"
             )
+            log_to_file(f"{id}: could not parse first image link from {url_first_page}")
             return
 
         log.debug(f"{direct_link_first_image = }")
@@ -568,6 +615,7 @@ class Scraper:
             log.warning(
                 f"There has been at least one error trying to download #{id:06}"
             )
+            log_to_file(f"{id}: errors during download (see logs)")
 
         return doujin_dir
 

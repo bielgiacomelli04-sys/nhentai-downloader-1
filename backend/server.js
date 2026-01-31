@@ -19,9 +19,22 @@ const HOST = process.env.HOST || "0.0.0.0";
 const MANGA_DIR = path.resolve("../manga");
 const SUPPORTED = ["jpg","jpeg","png","webp","gif","bmp"];
 const TEMP_DIR = path.join(os.tmpdir(), "nhentai-tmp");
+const LOG_FILE = path.join(__dirname, "errors.txt");
 
 let totalPages = 0;
 let dirSizeBytes = 0;
+
+async function logIssue(msg) {
+  try {
+    await fs.appendFile(
+      LOG_FILE,
+      `[${new Date().toISOString()}] ${msg}\n`,
+      { encoding: "utf8" }
+    );
+  } catch (err) {
+    console.warn(`Failed to write log entry: ${err.message}`);
+  }
+}
 
 async function getDirSize(dir) {
   let size = 0;
@@ -57,6 +70,40 @@ async function findPage(num, page) {
     } catch {}
   }
   return null;
+}
+
+async function validateManga(num, { full = false, reason = "" } = {}) {
+  const metaPath = path.join(MANGA_DIR, `${num}/meta.json`);
+  let meta;
+  try {
+    const raw = await fs.readFile(metaPath, "utf8");
+    meta = JSON.parse(raw);
+  } catch (err) {
+    await logIssue(`meta missing for ${num} (${reason || ""}): ${err.message}`);
+    return { entry: null, missingPages: [] };
+  }
+
+  if (!meta.pages || meta.pages <= 0) {
+    await logIssue(`invalid page count for ${num} (${reason || ""})`);
+    return { entry: null, missingPages: [] };
+  }
+
+  const missingPages = [];
+  const pagesToCheck = full ? Array.from({ length: meta.pages }, (_, i) => i + 1) : [1];
+  for (const p of pagesToCheck) {
+    const info = await findPage(num, p);
+    if (!info) {
+      missingPages.push(p);
+      if (!full) break;
+    }
+  }
+
+  if (missingPages.length) {
+    const preview = missingPages.slice(0, 10).join(",");
+    await logIssue(`missing pages for ${num} (${reason || ""}): ${preview}${missingPages.length > 10 ? "..." : ""}`);
+  }
+
+  return { entry: missingPages.length ? null : { number: num, ...meta }, missingPages };
 }
 
 const app = express();
@@ -105,20 +152,12 @@ async function buildCache() {
   const out = [];
   totalPages = 0;
   for (const n of numbers) {
-    try {
-      const metaRaw = await fs.readFile(path.join(MANGA_DIR, `${n}/meta.json`));
-      const meta = JSON.parse(metaRaw);
-      if (meta.pages > 0) {
-        const page1 = await findPage(n, 1);
-        if (page1) {
-          out.push({ number: n, ...meta });
-          totalPages += meta.pages;
-        } else {
-          console.warn(`Skipping ${n}: missing images`);
-        }
-      }
-    } catch (err) {
-      console.warn(`Skipping ${n}: ${err.message}`);
+    const { entry, missingPages } = await validateManga(n, { full: false, reason: "build" });
+    if (entry) {
+      out.push(entry);
+      totalPages += entry.pages;
+    } else if (!missingPages.length) {
+      console.warn(`Skipping ${n}: invalid metadata`);
     }
   }
   dirSizeBytes = await getDirSize(MANGA_DIR);
@@ -173,10 +212,37 @@ app.get("/api/manga/:num", (req,res) => {
   res.json(entry);
 });
 
+async function refreshManga(num, reason = "client") {
+  const { entry, missingPages } = await validateManga(num, { full: true, reason });
+  mangaCache = mangaCache.filter(m => m.number !== num);
+  if (entry) {
+    mangaCache.push(entry);
+    mangaCache.sort((a, b) => a.number - b.number);
+    totalPages = mangaCache.reduce((s, m) => s + (m.pages || 0), 0);
+  }
+  dirSizeBytes = await getDirSize(MANGA_DIR);
+  lastBuild = Date.now();
+  return { entry, missingPages };
+}
+
+app.post("/api/manga/:num/rescan", async (req,res) => {
+  const num = +req.params.num;
+  if (Number.isNaN(num)) return res.status(400).json({ error: "Invalid id" });
+  const reason = req.body?.reason || "manual-rescan";
+  const result = await refreshManga(num, reason);
+  res.json({ ok: !!result.entry, missingPages: result.missingPages, ts: lastBuild });
+});
+
 app.get("/api/manga/:num/archive", async (req,res) => {
   const num = +req.params.num;
-  const entry = mangaCache.find(m => m.number === num);
-  if(!entry) return res.status(404).end();
+  const entryInCache = mangaCache.find(m => m.number === num);
+  const { entry, missingPages } = await validateManga(num, { full: true, reason: "archive" });
+  if(!entry && !entryInCache) return res.status(404).json({ error: "Not found" });
+  if(missingPages.length) {
+    await buildCache();
+    return res.status(409).json({ error: "Missing pages", missingPages });
+  }
+  if(!entry) return res.status(404).json({ error: "Manga incomplete" });
   const fname = `doujinshi_${String(num).padStart(5, '0')}`;
   res.setHeader("Content-Type","application/zip");
   res.setHeader("Content-Disposition", `attachment; filename="${fname}.zip"`);
@@ -193,8 +259,14 @@ app.get("/api/manga/:num/archive", async (req,res) => {
 
 app.get("/api/manga/:num/pdf", async (req,res) => {
   const num = +req.params.num;
-  const entry = mangaCache.find(m => m.number === num);
-  if(!entry) return res.status(404).end();
+  const entryInCache = mangaCache.find(m => m.number === num);
+  const { entry, missingPages } = await validateManga(num, { full: true, reason: "pdf" });
+  if(!entry && !entryInCache) return res.status(404).json({ error: "Not found" });
+  if(missingPages.length) {
+    await buildCache();
+    return res.status(409).json({ error: "Missing pages", missingPages });
+  }
+  if(!entry) return res.status(404).json({ error: "Manga incomplete" });
   try {
     await fs.mkdir(TEMP_DIR,{ recursive:true });
     const tmp = path.join(TEMP_DIR, `${num}-${Date.now()}.pdf`);

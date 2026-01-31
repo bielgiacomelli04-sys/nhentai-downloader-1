@@ -16,9 +16,10 @@ let loginRequired = false;
 
 const PAGE_CACHE_LIMIT = 10;             // max pages kept in memory
 const PREFETCH_AHEAD   = 2;              // pages to prefetch after current
-const pageCache = new Map();             // page -> { blob, ext }
+const pageCache = new Map();             // key (manga:page) -> { blob, ext }
 
 let dirSizeBytes = 0;
+const pendingRescans = new Set();        // avoid spamming backend
 
 function fmt(n, d = 0) {
   return Number(n)
@@ -48,19 +49,20 @@ function trimPageCache() {
   }
 }
 
-async function fetchPageBlob(page) {
-  if (pageCache.has(page)) return pageCache.get(page);
+async function fetchPageBlob(page, mangaId) {
+  const key = `${mangaId}:${page}`;
+  if (pageCache.has(key)) return pageCache.get(key);
   const exts = [currentExt, ...supportedFormats.filter(e => e !== currentExt)];
   for (const ext of exts) {
     try {
       const res = await fetch(
-        `${MANGA_PATH}/${currentManga}/${page}.${ext}`,
+        `${MANGA_PATH}/${mangaId}/${page}.${ext}`,
         { headers: authHeaders() }
       );
       if (!res.ok) throw new Error();
       const blob = await res.blob();
       const data = { blob, ext };
-      pageCache.set(page, data);
+      pageCache.set(key, data);
       trimPageCache();
       return data;
     } catch {}
@@ -68,11 +70,12 @@ async function fetchPageBlob(page) {
   throw new Error("page not found");
 }
 
-function prefetchPages(start) {
+function prefetchPages(mangaId, start) {
   for (let i = 0; i < PREFETCH_AHEAD; i++) {
     const p = start + i;
     if (p > maxPage) break;
-    if (!pageCache.has(p)) fetchPageBlob(p).catch(() => {});
+    const key = `${mangaId}:${p}`;
+    if (!pageCache.has(key)) fetchPageBlob(p, mangaId).catch(() => {});
   }
 }
 
@@ -384,6 +387,10 @@ function renderGrid() {
   const grid  = document.getElementById("mangaGrid");
   const empty = document.getElementById("noResults");
 
+  const totalPages = Math.max(1, Math.ceil(filteredManga.length / PAGE_SIZE));
+  if (libraryPage > totalPages) libraryPage = totalPages;
+  if (libraryPage < 1) libraryPage = 1;
+
   if (!filteredManga.length) {
     grid.innerHTML = "";
     empty.style.display = "block";
@@ -495,6 +502,18 @@ async function downloadManga(num, type) {
   }
 }
 
+async function requestRescan(num, reason) {
+  if (pendingRescans.has(num)) return;
+  pendingRescans.add(num);
+  try {
+    await fetch(`${API_BASE}/api/manga/${num}/rescan`, {
+      method: "POST",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ reason }),
+    });
+  } catch {}
+}
+
 function closeAllMenus() {
   document.querySelectorAll('.download-menu').forEach(m => {
     m.style.display = 'none';
@@ -510,8 +529,9 @@ function loadThumb(img) {
 
   const tryNext = async () => {
     if (idx >= supportedFormats.length) {
-      img.closest(".manga-card")?.remove();
-      updateCounts();
+      img.alt = "missing thumbnail";
+      img.classList.add("missing-thumb");
+      requestRescan(num, "missing-thumb");
       return;
     }
     const ext = supportedFormats[idx++];
@@ -551,6 +571,10 @@ function updateStats() {
 }
 
 function updateCounts() {
+  if (!filteredManga.length) {
+    document.getElementById("resultsCount").textContent = "0-0 / 0";
+    return;
+  }
   const start = (libraryPage - 1) * PAGE_SIZE + 1;
   const end   = Math.min(libraryPage * PAGE_SIZE, filteredManga.length);
   document.getElementById("resultsCount").textContent =
@@ -694,7 +718,8 @@ async function loadPage() {
   err.style.display = "none";
 
   try {
-    const { blob, ext } = await fetchPageBlob(currentPage);
+    const target = currentManga;
+    const { blob, ext } = await fetchPageBlob(currentPage, target);
     currentExt = ext;
     const url = URL.createObjectURL(blob);
     await new Promise((resolve, reject) => {
@@ -704,11 +729,12 @@ async function loadPage() {
     });
     loader.style.display = "none";
     img.classList.add("active");
-    prefetchPages(currentPage + 1);
+    prefetchPages(target, currentPage + 1);
     return;
   } catch {
     loader.style.display = "none";
     err.style.display = "block";
+    if (currentManga) requestRescan(currentManga, `missing-page-${currentPage}`);
   }
 }
 
